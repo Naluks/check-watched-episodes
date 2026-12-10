@@ -78,9 +78,14 @@ function init() {
 
         // ------------------------------------------------------------------ AniList
 
-        const collection = {} // mediaId -> { status, progress, episodes, title }
-        let collectionAt = 0
-        const infos = {} // mediaId -> { found, status, progress, at }
+        // Your whole AniList list, kept in memory and saved here so the marks are there the moment a page opens.
+        // mediaId -> { status, progress, episodes, title }
+        const library = {}
+        const saved = load("library", {})
+        Object.keys(saved).forEach((key) => { library[key] = saved[key] })
+        let librarySynced = 0
+        let hasToken = true
+        let syncProblem = ""
         const mediaCache = {} // mediaId -> { episodes, title }
 
         function getToken() {
@@ -98,110 +103,128 @@ function init() {
             return res && res.data ? res.data : res
         }
 
-        // Last resort: Seanime's copy of the user's lists
-        function loadCollection(force) {
-            if (!force && Date.now() - collectionAt < INFO_TTL) return
-            try {
-                const data = $anilist.getAnimeCollection(false)
-                const lists = (data && data.MediaListCollection && data.MediaListCollection.lists) || []
-                Object.keys(collection).forEach((key) => delete collection[key])
-                lists.forEach((list) => {
-                    (list.entries || []).forEach((entry) => {
-                        if (!entry.media) return
-                        // The list a media sits in is its status; custom lists carry no status
-                        if (!list.status && collection[entry.media.id]) return
-                        const title = entry.media.title || {}
-                        collection[entry.media.id] = {
-                            status: String(list.status || entry.status || ""),
-                            progress: entry.progress || 0,
-                            title: String(title.userPreferred || title.romaji || title.english || ""),
-                        }
-                    })
+        function pickTitle(title) {
+            title = title || {}
+            return String(title.userPreferred || title.romaji || title.english || "")
+        }
+
+        // Reads your whole list straight from AniList with your token
+        function fetchFromToken() {
+            if (!getToken()) {
+                hasToken = false
+                return null
+            }
+            hasToken = true
+            const viewer = gql("query{Viewer{id}}", {})
+            const userId = viewer && viewer.Viewer && viewer.Viewer.id
+            if (!userId) throw new Error("no user")
+            const data = gql("query($u:Int){MediaListCollection(userId:$u,type:ANIME){lists{entries{mediaId status progress media{episodes title{userPreferred romaji english}}}}}}", { u: userId })
+            const lists = (data && data.MediaListCollection && data.MediaListCollection.lists) || []
+            const out = {}
+            lists.forEach((list) => {
+                (list.entries || []).forEach((entry) => {
+                    const id = entry.mediaId || (entry.media && entry.media.id)
+                    if (!id) return
+                    out[id] = {
+                        status: String(entry.status || ""),
+                        progress: entry.progress || 0,
+                        episodes: (entry.media && entry.media.episodes) || 0,
+                        title: pickTitle(entry.media && entry.media.title),
+                    }
                 })
-                collectionAt = Date.now()
+            })
+            return out
+        }
+
+        // Seanime's own copy of your lists
+        function fetchFromSeanime() {
+            const data = $anilist.getAnimeCollection(false)
+            const lists = (data && data.MediaListCollection && data.MediaListCollection.lists) || []
+            const out = {}
+            lists.forEach((list) => {
+                (list.entries || []).forEach((entry) => {
+                    if (!entry.media) return
+                    // The list a media sits in is its status; custom lists carry no status
+                    const status = String(list.status || entry.status || "")
+                    if (!list.status && out[entry.media.id]) return
+                    out[entry.media.id] = {
+                        status: status,
+                        progress: entry.progress || 0,
+                        episodes: entry.media.episodes || 0,
+                        title: pickTitle(entry.media.title),
+                    }
+                })
+            })
+            return out
+        }
+
+        // Returns true when something changed
+        function syncLibrary() {
+            let fromToken = null
+            let fromSeanime = null
+            syncProblem = ""
+            try {
+                fromToken = fetchFromToken()
             }
             catch (e) {
-                console.error("Could not read the anime collection", e)
+                syncProblem = "Could not read your list from AniList: " + e
+                console.warn(syncProblem)
             }
+            try {
+                fromSeanime = fetchFromSeanime()
+            }
+            catch (e) {
+                console.warn("Could not read Seanime's collection", e)
+            }
+            if (!fromToken && !fromSeanime) return false
+
+            const next = {}
+            if (fromSeanime) Object.keys(fromSeanime).forEach((id) => { next[id] = fromSeanime[id] })
+            // AniList's own answer is the freshest
+            if (fromToken) Object.keys(fromToken).forEach((id) => { next[id] = fromToken[id] })
+
+            const before = JSON.stringify(library)
+            Object.keys(library).forEach((id) => { delete library[id] })
+            Object.keys(next).forEach((id) => { library[id] = next[id] })
+            librarySynced = Date.now()
+            if (JSON.stringify(library) === before) return false
+            $storage.set("library", library)
+            return true
         }
 
         function mediaInfo(id) {
             if (mediaCache[id]) return mediaCache[id]
-            const info = { episodes: 0, title: "" }
-            try {
-                const media = $anilist.getAnime(id)
-                if (media) {
-                    const title = media.title || {}
-                    info.title = String(title.userPreferred || title.romaji || title.english || "")
-                    info.episodes = media.episodes || (media.nextAiringEpisode && media.nextAiringEpisode.episode ? media.nextAiringEpisode.episode - 1 : 0) || 0
+            const entry = library[id]
+            const info = { episodes: entry ? entry.episodes || 0 : 0, title: entry ? entry.title || "" : "" }
+            if (!info.episodes || !info.title) {
+                try {
+                    const media = $anilist.getAnime(id)
+                    if (media) {
+                        if (!info.title) info.title = pickTitle(media.title)
+                        if (!info.episodes) info.episodes = media.episodes || (media.nextAiringEpisode && media.nextAiringEpisode.episode ? media.nextAiringEpisode.episode - 1 : 0) || 0
+                    }
+                }
+                catch (e) {
+                    console.warn("Could not read the anime " + id, e)
                 }
             }
-            catch (e) {
-                console.warn("Could not read the anime " + id, e)
-            }
-            if (!info.title && collection[id]) info.title = collection[id].title
             if (info.episodes || info.title) mediaCache[id] = info
-            return info
-        }
-
-        // Where the anime sits on the user's AniList: the user's own token first, then Seanime's own data
-        async function loadInfo(id, force) {
-            const cached = infos[id]
-            if (!force && cached && Date.now() - cached.at < INFO_TTL) return cached
-            let info = null
-
-            if (getToken()) {
-                try {
-                    const data = gql("query($id:Int){Media(id:$id){mediaListEntry{status progress}}}", { id: Number(id) })
-                    const entry = data && data.Media && data.Media.mediaListEntry
-                    info = entry
-                        ? { found: true, status: String(entry.status || ""), progress: entry.progress || 0 }
-                        : { found: false, status: "", progress: 0 }
-                }
-                catch (e) {
-                    console.warn("Could not read the list entry from AniList", e)
-                }
-            }
-
-            if (!info) {
-                try {
-                    const entry = await ctx.anime.getAnimeEntry(id)
-                    const data = entry && entry.listData
-                    info = data
-                        ? { found: true, status: String(data.status || ""), progress: data.progress || 0 }
-                        : { found: false, status: "", progress: 0 }
-                }
-                catch (e) {
-                    console.warn("Could not read the entry from Seanime", e)
-                }
-            }
-
-            if (!info) {
-                loadCollection(true)
-                const entry = collection[id]
-                info = entry
-                    ? { found: true, status: entry.status, progress: entry.progress }
-                    : { found: false, status: "", progress: 0 }
-            }
-
-            info.at = Date.now()
-            infos[id] = info
             return info
         }
 
         // Highest episode AniList counts as watched
         function derived(id) {
-            const info = infos[id]
-            if (!info || !info.found) return 0
-            let progress = info.progress
+            const info = library[id]
+            if (!info) return 0
+            let progress = info.progress || 0
             // A finished show counts in full, even when its progress was never filled in
-            if (info.status === "COMPLETED") progress = Math.max(progress, mediaInfo(id).episodes || 0)
+            if (info.status === "COMPLETED") progress = Math.max(progress, info.episodes || mediaInfo(id).episodes || 0)
             return progress
         }
 
         function allowed(id) {
             if (settings.mode === "all") return true
-            const info = infos[id]
+            const info = library[id]
             return !!info && (info.status === "CURRENT" || info.status === "REPEATING")
         }
 
@@ -365,7 +388,6 @@ function init() {
                 await clearAll()
                 return
             }
-            await loadInfo(id, false)
             const show = allowed(id)
 
             // Overlays on the episode images
@@ -421,7 +443,10 @@ function init() {
                 }
                 return
             }
-            if (ours && (ours.attributes || {})["data-cwe-progress"] === String(total)) return
+            if (ours && (ours.attributes || {})["data-cwe-progress"] === String(total)) {
+                original.setCssText("display:none")
+                return
+            }
             if (ours) ours.remove()
             original.setCssText("display:none")
             const number = await ctx.dom.createElement("span")
@@ -491,25 +516,29 @@ function init() {
             })
             saveMarks()
 
-            const previous = infos[id] || { found: false, status: "" }
-            infos[id] = {
-                found: true,
+            const previous = library[id] || {}
+            library[id] = {
                 status: media.episodes && number >= media.episodes ? "COMPLETED" : (previous.status || "CURRENT"),
                 progress: number,
-                at: Date.now(),
+                episodes: previous.episodes || media.episodes || 0,
+                title: previous.title || media.title || "",
             }
+            $storage.set("library", library)
             markRef.setValue("")
             notice.set("Episodes 1 to " + number + " marked as watched and AniList updated.")
             ctx.toast.success("Episodes 1 to " + number + " marked as watched")
             ctx.setTimeout(() => {
                 try {
                     $anilist.refreshAnimeCollection()
-                    collectionAt = 0
                 }
                 catch (e) {
                     console.warn("Could not refresh the collection", e)
                 }
-            }, 300)
+                if (syncLibrary()) {
+                    bump()
+                    refresh()
+                }
+            }, 400)
             bump()
             refresh()
         })
@@ -601,16 +630,9 @@ function init() {
                 return tray.stack(items, { gap: 3 })
             }
 
-            if (!infos[id]) {
-                // Not known yet: fetch it, then draw again
-                loadInfo(id, false).then(() => {
-                    bump()
-                    refresh()
-                })
-            }
             const media = mediaInfo(id)
             const limit = media.episodes ? " (1 to " + media.episodes + ")" : ""
-            const total = allowed(id) || !infos[id] ? count(id) : count(id)
+            const total = count(id)
             const r = rec(id)
 
             const batchButtons = (kind) => r.batches
@@ -624,7 +646,13 @@ function init() {
 
             items.push(tray.text(String(media.title || "This anime"), { style: { fontWeight: "600", fontSize: "1.05rem", marginTop: "0.5rem" } }))
             items.push(tray.text(total + (total === 1 ? " episode" : " episodes") + " checked", { style: { opacity: "0.7" } }))
-            if (!allowed(id) && infos[id]) {
+            if (!hasToken) {
+                items.push(tray.text("Your AniList list can't be read yet. Open Extensions, find this plugin and grant the \"AniList token\" and \"Database\" permissions.", { style: { color: "#f59e0b", fontSize: "0.8rem" } }))
+            }
+            else if (!library[id]) {
+                items.push(tray.text("This anime is not on your AniList list yet, so only episodes you play or mark here are checked.", { style: { opacity: "0.6", fontSize: "0.8rem" } }))
+            }
+            if (!allowed(id)) {
                 items.push(tray.text("Marks are hidden here because this anime is not in your Watching list. Change the setting above to see them.", { style: { opacity: "0.6", fontSize: "0.8rem" } }))
             }
 
@@ -655,7 +683,18 @@ function init() {
             markError.set("")
             deleteError.set("")
             notice.set("")
-            if (id) ctx.setTimeout(() => refresh(), 400)
+            if (id) {
+                // Marks come from what is saved here, so they appear at once; AniList is asked again in the background
+                refresh()
+                ctx.setTimeout(() => refresh(), 400)
+                ctx.setTimeout(() => refresh(), 1500)
+                if (Date.now() - librarySynced > 15000) {
+                    ctx.setTimeout(() => {
+                        if (syncLibrary()) bump()
+                        refresh()
+                    }, 1200)
+                }
+            }
             else refresh()
         })
         ctx.screen.loadCurrent()
@@ -672,5 +711,22 @@ function init() {
 
         ctx.setInterval(() => checkPlayback(), POLL_MS)
         checkPlayback()
+
+        // The page redraws its episodes by itself at times: look again now and then so the marks never go missing
+        ctx.setInterval(() => {
+            if (currentId()) refresh()
+        }, 2000)
+
+        // Read the whole AniList list on start and every few minutes
+        ctx.setTimeout(() => {
+            if (syncLibrary()) bump()
+            refresh()
+        }, 300)
+        ctx.setInterval(() => {
+            if (syncLibrary()) {
+                bump()
+                refresh()
+            }
+        }, 120000)
     })
 }
