@@ -89,6 +89,7 @@ function init() {
                         collection[entry.media.id] = {
                             status: String(list.status || entry.status || ""),
                             progress: entry.progress || 0,
+                            episodes: entry.media.episodes || 0,
                             title: String(title.userPreferred || title.romaji || title.english || ""),
                         }
                     })
@@ -119,13 +120,20 @@ function init() {
             return info
         }
 
-        // Episodes AniList already counts as watched are marked once, so later deletions stay deleted
+        // Episodes AniList already counts as watched are marked, so shows watched before the plugin show up.
+        // A finished show counts as watched in full, even when its progress was never filled in.
+        // Later deletions stay deleted: only new AniList progress is added afterwards.
         function seed(id) {
-            const rec = record(id)
             const entry = collection[id]
-            const progress = entry ? entry.progress : 0
+            if (!entry) return // not known yet: try again later instead of giving up for good
+            const rec = record(id)
+            let progress = entry.progress
+            if (entry.status === "COMPLETED" && entry.episodes > progress) progress = entry.episodes
+
+            // Records created before the collection was known, or emptied by mistake, are filled in again
+            const retry = rec.seeded && rec.eps.length === 0 && !rec.cleared && progress > 0
             let changed = false
-            if (!rec.seeded) {
+            if (!rec.seeded || retry) {
                 if (progress > 0) addEpisodes(id, 1, progress)
                 rec.seeded = true
                 rec.lastProgress = progress
@@ -137,6 +145,13 @@ function init() {
                 changed = true
             }
             if (changed) saveWatched()
+        }
+
+        // What AniList says is watched right now, the same way seed() reads it
+        function currentProgress(id) {
+            const entry = collection[id]
+            if (!entry) return 0
+            return entry.status === "COMPLETED" && entry.episodes > entry.progress ? entry.episodes : entry.progress
         }
 
         function allowed(id) {
@@ -198,13 +213,18 @@ function init() {
 
         let painting = false
         let paintAgain = false
+        let paintStarted = 0
 
         async function refresh() {
+            // A request to the page can be lost, for example when the tab changes mid-draw.
+            // Never let one lost request block every later update.
+            if (painting && Date.now() - paintStarted > 4000) painting = false
             if (painting) {
                 paintAgain = true
                 return
             }
             painting = true
+            paintStarted = Date.now()
             try {
                 do {
                     paintAgain = false
@@ -354,7 +374,8 @@ function init() {
             seed(id)
             addEpisodes(id, 1, number)
             const rec = record(id)
-            rec.lastProgress = number
+            rec.cleared = false
+            rec.lastProgress = Math.max(number, currentProgress(id))
             saveWatched()
             markRef.setValue("")
             notice.set("Episodes 1 to " + number + " marked as watched and AniList updated.")
@@ -395,8 +416,8 @@ function init() {
             seed(id)
             const rec = record(id)
             rec.eps = []
-            const entry = collection[id]
-            rec.lastProgress = entry ? entry.progress : 0
+            rec.cleared = true
+            rec.lastProgress = currentProgress(id)
             saveWatched()
             forgetPlayback(id)
             notice.set("All checked episodes were removed here. AniList was not changed.")
@@ -427,8 +448,8 @@ function init() {
             seed(id)
             const rec = record(id)
             rec.eps = rec.eps.filter((n) => n < from || n > to)
-            const entry = collection[id]
-            rec.lastProgress = entry ? entry.progress : 0
+            if (rec.eps.length === 0) rec.cleared = true
+            rec.lastProgress = currentProgress(id)
             saveWatched()
             forgetPlayback(id)
             notice.set("Episodes " + from + " to " + to + " were unchecked here. AniList was not changed.")
@@ -500,7 +521,10 @@ function init() {
             ctx.dom.observe(SMALL, () => refresh())
             ctx.dom.observe(HEADER_BADGE, () => refresh())
         })
-        ctx.dom.onMainTabReady(() => refresh())
+        ctx.dom.onMainTabReady(() => {
+            painting = false
+            refresh()
+        })
 
         ctx.setInterval(() => checkPlayback(), POLL_MS)
         checkPlayback()
