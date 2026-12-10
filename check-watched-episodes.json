@@ -1,0 +1,25 @@
+{
+    "id": "check-watched-episodes",
+    "name": "Check Watched Episodes",
+    "version": "1.0.0",
+    "manifestURI": "https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/check-watched-episodes.json",
+    "language": "javascript",
+    "type": "plugin",
+    "description": "Marks the episodes you have watched on the anime page, updates the number at the top, and adds a tray to manage the marks.",
+    "author": "Naluks",
+    "icon": "https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/icon.png",
+    "website": "https://github.com/Naluks/check-watched-episodes",
+    "readme": "https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/README.md",
+    "notes": "An episode is checked when about 85% of it has been played. Works best with 'Enable watch history' turned on in Seanime's settings.",
+    "lang": "multi",
+    "payloadURI": "https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/code.js",
+    "plugin": {
+        "version": "1",
+        "permissions": {
+            "scopes": [
+                "storage",
+                "anilist"
+            ]
+        }
+    }
+}
