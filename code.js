@@ -4,12 +4,18 @@
 
 // Check Watched Episodes
 // Marks the episodes you have watched on the anime page, and lets you manage the marks from the tray.
+//
+// How the marks are decided, for one anime:
+//   shown = (episodes up to your AniList progress, or checked by playback / "Mark episodes") minus the ones you deleted here.
+// Deleting only hides marks in this plugin. It never changes AniList.
 
 function init() {
     $ui.register((ctx) => {
         // An episode counts as watched when this share of it has been played
         const THRESHOLD = 0.85
         const POLL_MS = 5000
+        const INFO_TTL = 30000
+        const MAX_BATCHES = 10
 
         const ICON = "https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/icon.png"
 
@@ -20,7 +26,7 @@ function init() {
         const HEADER_NUMBER = "[data-media-page-header-progress-badge-progress]"
         const HEADER_OURS = "[data-cwe-progress]"
 
-        // ------------------------------------------------------------------ data
+        // ------------------------------------------------------------------ storage
 
         // Stored values come back as Go objects, whose arrays cannot be changed in place: copy them into plain ones
         function load(key, fallback) {
@@ -33,38 +39,35 @@ function init() {
             }
         }
 
-        let settings = Object.assign({ mode: "current" }, load("settings", {}))
-        let watched = load("watched", {}) // mediaId -> { eps: [numbers], seeded, lastProgress }
-        let handled = load("handled", {}) // mediaId -> time of the last watch-history item taken into account
+        const settings = Object.assign({ mode: "current" }, load("settings", {}))
+        const handled = load("handled", {}) // mediaId -> time of the last watch-history item taken into account
 
-        const collection = {} // mediaId -> { status, progress, title }
-        let collectionAt = 0
-        const infoCache = {} // mediaId -> { episodes, title }
+        // mediaId -> { extra: [episodes checked by playback or by hand], deleted: [episodes hidden here], batches: [...] }
+        const marks = load("marks", {})
+        if (!Object.keys(marks).length) {
+            // Marks from the first versions of the plugin
+            const old = load("watched", {})
+            Object.keys(old).forEach((id) => {
+                if (old[id] && old[id].eps && old[id].eps.length) marks[id] = { extra: old[id].eps.slice(), deleted: [], batches: [] }
+            })
+            if (Object.keys(marks).length) $storage.set("marks", marks)
+        }
 
-        function saveWatched() {
-            $storage.set("watched", watched)
+        function saveMarks() {
+            $storage.set("marks", marks)
         }
 
         function saveHandled() {
             $storage.set("handled", handled)
         }
 
-        function record(id) {
-            if (!watched[id]) watched[id] = { eps: [], seeded: false, lastProgress: 0 }
-            return watched[id]
-        }
-
-        function isMarked(id, episode) {
-            const rec = watched[id]
-            return !!rec && rec.eps.indexOf(episode) > -1
-        }
-
-        function addEpisodes(id, from, to) {
-            const rec = record(id)
-            for (let n = from; n <= to; n++) {
-                if (rec.eps.indexOf(n) < 0) rec.eps.push(n)
-            }
-            rec.eps.sort((a, b) => a - b)
+        function rec(id) {
+            if (!marks[id]) marks[id] = { extra: [], deleted: [], batches: [] }
+            const r = marks[id]
+            if (!r.extra) r.extra = []
+            if (!r.deleted) r.deleted = []
+            if (!r.batches) r.batches = []
+            return r
         }
 
         function toMillis(time) {
@@ -73,9 +76,31 @@ function init() {
             return Date.parse(String(time)) || 0
         }
 
-        // What Seanime already knows about the user's AniList lists
+        // ------------------------------------------------------------------ AniList
+
+        const collection = {} // mediaId -> { status, progress, episodes, title }
+        let collectionAt = 0
+        const infos = {} // mediaId -> { found, status, progress, at }
+        const mediaCache = {} // mediaId -> { episodes, title }
+
+        function getToken() {
+            try {
+                return String($database.anilist.getToken() || "")
+            }
+            catch (e) {
+                return ""
+            }
+        }
+
+        function gql(query, variables) {
+            const res = $anilist.customQuery({ query: query, variables: variables }, getToken())
+            if (res && res.errors && res.errors.length) throw new Error(String(res.errors[0].message))
+            return res && res.data ? res.data : res
+        }
+
+        // Last resort: Seanime's copy of the user's lists
         function loadCollection(force) {
-            if (!force && Date.now() - collectionAt < 20000) return
+            if (!force && Date.now() - collectionAt < INFO_TTL) return
             try {
                 const data = $anilist.getAnimeCollection(false)
                 const lists = (data && data.MediaListCollection && data.MediaListCollection.lists) || []
@@ -83,13 +108,12 @@ function init() {
                 lists.forEach((list) => {
                     (list.entries || []).forEach((entry) => {
                         if (!entry.media) return
-                        const title = entry.media.title || {}
                         // The list a media sits in is its status; custom lists carry no status
                         if (!list.status && collection[entry.media.id]) return
+                        const title = entry.media.title || {}
                         collection[entry.media.id] = {
                             status: String(list.status || entry.status || ""),
                             progress: entry.progress || 0,
-                            episodes: entry.media.episodes || 0,
                             title: String(title.userPreferred || title.romaji || title.english || ""),
                         }
                     })
@@ -102,7 +126,7 @@ function init() {
         }
 
         function mediaInfo(id) {
-            if (infoCache[id]) return infoCache[id]
+            if (mediaCache[id]) return mediaCache[id]
             const info = { episodes: 0, title: "" }
             try {
                 const media = $anilist.getAnime(id)
@@ -116,48 +140,122 @@ function init() {
                 console.warn("Could not read the anime " + id, e)
             }
             if (!info.title && collection[id]) info.title = collection[id].title
-            if (info.episodes || info.title) infoCache[id] = info
+            if (info.episodes || info.title) mediaCache[id] = info
             return info
         }
 
-        // Episodes AniList already counts as watched are marked, so shows watched before the plugin show up.
-        // A finished show counts as watched in full, even when its progress was never filled in.
-        // Later deletions stay deleted: only new AniList progress is added afterwards.
-        function seed(id) {
-            const entry = collection[id]
-            if (!entry) return // not known yet: try again later instead of giving up for good
-            const rec = record(id)
-            let progress = entry.progress
-            if (entry.status === "COMPLETED" && entry.episodes > progress) progress = entry.episodes
+        // Where the anime sits on the user's AniList: the user's own token first, then Seanime's own data
+        async function loadInfo(id, force) {
+            const cached = infos[id]
+            if (!force && cached && Date.now() - cached.at < INFO_TTL) return cached
+            let info = null
 
-            // Records created before the collection was known, or emptied by mistake, are filled in again
-            const retry = rec.seeded && rec.eps.length === 0 && !rec.cleared && progress > 0
-            let changed = false
-            if (!rec.seeded || retry) {
-                if (progress > 0) addEpisodes(id, 1, progress)
-                rec.seeded = true
-                rec.lastProgress = progress
-                changed = true
+            if (getToken()) {
+                try {
+                    const data = gql("query($id:Int){Media(id:$id){mediaListEntry{status progress}}}", { id: Number(id) })
+                    const entry = data && data.Media && data.Media.mediaListEntry
+                    info = entry
+                        ? { found: true, status: String(entry.status || ""), progress: entry.progress || 0 }
+                        : { found: false, status: "", progress: 0 }
+                }
+                catch (e) {
+                    console.warn("Could not read the list entry from AniList", e)
+                }
             }
-            else if (progress !== rec.lastProgress) {
-                if (progress > rec.lastProgress) addEpisodes(id, rec.lastProgress + 1, progress)
-                rec.lastProgress = progress
-                changed = true
+
+            if (!info) {
+                try {
+                    const entry = await ctx.anime.getAnimeEntry(id)
+                    const data = entry && entry.listData
+                    info = data
+                        ? { found: true, status: String(data.status || ""), progress: data.progress || 0 }
+                        : { found: false, status: "", progress: 0 }
+                }
+                catch (e) {
+                    console.warn("Could not read the entry from Seanime", e)
+                }
             }
-            if (changed) saveWatched()
+
+            if (!info) {
+                loadCollection(true)
+                const entry = collection[id]
+                info = entry
+                    ? { found: true, status: entry.status, progress: entry.progress }
+                    : { found: false, status: "", progress: 0 }
+            }
+
+            info.at = Date.now()
+            infos[id] = info
+            return info
         }
 
-        // What AniList says is watched right now, the same way seed() reads it
-        function currentProgress(id) {
-            const entry = collection[id]
-            if (!entry) return 0
-            return entry.status === "COMPLETED" && entry.episodes > entry.progress ? entry.episodes : entry.progress
+        // Highest episode AniList counts as watched
+        function derived(id) {
+            const info = infos[id]
+            if (!info || !info.found) return 0
+            let progress = info.progress
+            // A finished show counts in full, even when its progress was never filled in
+            if (info.status === "COMPLETED") progress = Math.max(progress, mediaInfo(id).episodes || 0)
+            return progress
         }
 
         function allowed(id) {
             if (settings.mode === "all") return true
-            const entry = collection[id]
-            return !!entry && (entry.status === "CURRENT" || entry.status === "REPEATING")
+            const info = infos[id]
+            return !!info && (info.status === "CURRENT" || info.status === "REPEATING")
+        }
+
+        // ------------------------------------------------------------------ marks
+
+        function highest(id) {
+            const r = marks[id]
+            let top = derived(id)
+            if (r) r.extra.forEach((n) => { if (n > top) top = n })
+            return top
+        }
+
+        function isVisible(id, episode) {
+            const r = marks[id]
+            if (r && r.deleted.indexOf(episode) > -1) return false
+            if (episode <= derived(id)) return true
+            return !!r && r.extra.indexOf(episode) > -1
+        }
+
+        function visibleEpisodes(id, from, to) {
+            const out = []
+            const last = Math.min(to, highest(id))
+            for (let n = from; n <= last; n++) {
+                if (isVisible(id, n)) out.push(n)
+            }
+            return out
+        }
+
+        function count(id) {
+            return visibleEpisodes(id, 1, highest(id)).length
+        }
+
+        function unhide(id, episodes) {
+            const r = rec(id)
+            r.deleted = r.deleted.filter((n) => episodes.indexOf(n) < 0)
+            r.batches.forEach((batch) => {
+                batch.eps = batch.eps.filter((n) => episodes.indexOf(n) < 0)
+            })
+            r.batches = r.batches.filter((batch) => batch.eps.length > 0)
+        }
+
+        function hide(id, episodes, kind, label) {
+            const r = rec(id)
+            episodes.forEach((n) => {
+                if (r.deleted.indexOf(n) < 0) r.deleted.push(n)
+            })
+            r.batches.unshift({ kind: kind, label: label, eps: episodes.slice(), at: Date.now() })
+            r.batches = r.batches.slice(0, MAX_BATCHES)
+        }
+
+        function checkEpisode(id, episode) {
+            const r = rec(id)
+            unhide(id, [episode])
+            if (r.extra.indexOf(episode) < 0) r.extra.push(episode)
         }
 
         // ------------------------------------------------------------------ marking while playing
@@ -177,18 +275,31 @@ function init() {
                 const updated = toMillis(item.timeUpdated)
                 if (updated <= (handled[item.mediaId] || 0)) return
                 if (item.currentTime / item.duration >= THRESHOLD) {
-                    // Played long enough: this one counts as watched
-                    seed(item.mediaId)
-                    if (!isMarked(item.mediaId, item.episodeNumber)) {
-                        addEpisodes(item.mediaId, item.episodeNumber, item.episodeNumber)
-                        saveWatched()
-                        touched = true
-                    }
+                    // Played long enough: it counts as watched, also when it was deleted here before (a rewatch)
+                    checkEpisode(item.mediaId, item.episodeNumber)
                     handled[item.mediaId] = updated
-                    saveHandled()
+                    touched = true
                 }
             })
-            if (touched) refresh()
+            if (touched) {
+                saveMarks()
+                saveHandled()
+                refresh()
+            }
+        }
+
+        // The item being played is remembered so what was already played does not mark the episode again
+        function forgetPlayback(id) {
+            try {
+                const item = ctx.continuity.getWatchHistoryItem(id)
+                if (item) {
+                    handled[id] = Math.max(handled[id] || 0, toMillis(item.timeUpdated))
+                    saveHandled()
+                }
+            }
+            catch (e) {
+                // nothing to forget
+            }
         }
 
         // ------------------------------------------------------------------ page
@@ -254,7 +365,8 @@ function init() {
                 await clearAll()
                 return
             }
-            loadCollection(false)
+            await loadInfo(id, false)
+            const show = allowed(id)
 
             // Overlays on the episode images
             const wanted = {}
@@ -265,9 +377,8 @@ function init() {
                     const attributes = element.attributes || {}
                     const mediaId = Number(attributes["data-media-id"])
                     const episode = Number(attributes["data-progress-number"]) || 0
-                    if (!mediaId || !episode) return
-                    seed(mediaId)
-                    if (!allowed(mediaId) || !isMarked(mediaId, episode)) return
+                    if (mediaId !== id || !episode) return
+                    if (!show || !isVisible(id, episode)) return
                     const key = (big ? "card:" : "item:") + mediaId + ":" + episode
                     wanted[key] = true
                     targets.push({ element: element, key: key, big: big })
@@ -297,26 +408,25 @@ function init() {
             }
 
             // The number at the top of the page
-            seed(id)
             const badge = await ctx.dom.queryOne(HEADER_BADGE)
             if (!badge) return
-            const count = allowed(id) ? (watched[id] ? watched[id].eps.length : 0) : 0
+            const total = show ? count(id) : 0
             const ours = await ctx.dom.queryOne(HEADER_OURS)
             const original = await badge.queryOne(HEADER_NUMBER)
             if (!original) return
-            if (!count) {
+            if (!total) {
                 if (ours) {
                     ours.remove()
                     original.setCssText("")
                 }
                 return
             }
-            if (ours && (ours.attributes || {})["data-cwe-progress"] === String(count)) return
+            if (ours && (ours.attributes || {})["data-cwe-progress"] === String(total)) return
             if (ours) ours.remove()
             original.setCssText("display:none")
             const number = await ctx.dom.createElement("span")
-            number.setAttribute("data-cwe-progress", String(count))
-            number.setInnerHTML(String(count))
+            number.setAttribute("data-cwe-progress", String(total))
+            number.setInnerHTML(String(total))
             original.after(number)
         }
 
@@ -346,6 +456,7 @@ function init() {
             const value = event && event.value ? event.value : modeRef.current
             settings.mode = value === "all" ? "all" : "current"
             $storage.set("settings", settings)
+            bump()
             refresh()
         })
 
@@ -354,36 +465,46 @@ function init() {
             notice.set("")
             const id = currentId()
             if (!id) return
-            const info = mediaInfo(id)
+            const media = mediaInfo(id)
             const number = parseNumber(markRef.current)
             if (number === null || number < 1) {
                 markError.set("Enter an episode number, 1 or higher.")
                 return
             }
-            if (info.episodes && number > info.episodes) {
-                markError.set("This anime only has " + info.episodes + " episodes.")
+            if (media.episodes && number > media.episodes) {
+                markError.set("This anime only has " + media.episodes + " episodes.")
                 return
             }
             try {
-                $anilist.updateEntryProgress(id, number, info.episodes || undefined)
+                $anilist.updateEntryProgress(id, number, media.episodes || undefined)
             }
             catch (e) {
                 markError.set("Could not update AniList: " + e)
                 return
             }
-            seed(id)
-            addEpisodes(id, 1, number)
-            const rec = record(id)
-            rec.cleared = false
-            rec.lastProgress = Math.max(number, currentProgress(id))
-            saveWatched()
+            const all = []
+            for (let n = 1; n <= number; n++) all.push(n)
+            unhide(id, all)
+            const r = rec(id)
+            all.forEach((n) => {
+                if (r.extra.indexOf(n) < 0) r.extra.push(n)
+            })
+            saveMarks()
+
+            const previous = infos[id] || { found: false, status: "" }
+            infos[id] = {
+                found: true,
+                status: media.episodes && number >= media.episodes ? "COMPLETED" : (previous.status || "CURRENT"),
+                progress: number,
+                at: Date.now(),
+            }
             markRef.setValue("")
             notice.set("Episodes 1 to " + number + " marked as watched and AniList updated.")
             ctx.toast.success("Episodes 1 to " + number + " marked as watched")
             ctx.setTimeout(() => {
                 try {
                     $anilist.refreshAnimeCollection()
-                    loadCollection(true)
+                    collectionAt = 0
                 }
                 catch (e) {
                     console.warn("Could not refresh the collection", e)
@@ -393,34 +514,20 @@ function init() {
             refresh()
         })
 
-        // Deleting only touches the marks shown here, never AniList. The playback item is
-        // remembered so the episode is not marked again by what was already played.
-        function forgetPlayback(id) {
-            try {
-                const item = ctx.continuity.getWatchHistoryItem(id)
-                if (item) {
-                    handled[id] = Math.max(handled[id] || 0, toMillis(item.timeUpdated))
-                    saveHandled()
-                }
-            }
-            catch (e) {
-                // nothing to forget
-            }
-        }
-
         ctx.registerEventHandler("cwe-clear-all", () => {
             deleteError.set("")
             notice.set("")
             const id = currentId()
             if (!id) return
-            seed(id)
-            const rec = record(id)
-            rec.eps = []
-            rec.cleared = true
-            rec.lastProgress = currentProgress(id)
-            saveWatched()
+            const episodes = visibleEpisodes(id, 1, highest(id))
+            if (!episodes.length) {
+                notice.set("No episodes are checked.")
+                bump()
+                return
+            }
+            hide(id, episodes, "all", episodes.length + (episodes.length === 1 ? " episode" : " episodes") + " deleted")
+            saveMarks()
             forgetPlayback(id)
-            notice.set("All checked episodes were removed here. AniList was not changed.")
             bump()
             refresh()
         })
@@ -430,32 +537,49 @@ function init() {
             notice.set("")
             const id = currentId()
             if (!id) return
-            const info = mediaInfo(id)
+            const media = mediaInfo(id)
             const from = parseNumber(fromRef.current)
             const to = parseNumber(toRef.current)
             if (from === null || to === null || from < 1 || to < 1) {
                 deleteError.set("Enter both numbers, 1 or higher.")
                 return
             }
-            if (info.episodes && (from > info.episodes || to > info.episodes)) {
-                deleteError.set("This anime only has " + info.episodes + " episodes.")
+            if (media.episodes && (from > media.episodes || to > media.episodes)) {
+                deleteError.set("This anime only has " + media.episodes + " episodes.")
                 return
             }
             if (from > to) {
                 deleteError.set("The first number must not be larger than the second.")
                 return
             }
-            seed(id)
-            const rec = record(id)
-            rec.eps = rec.eps.filter((n) => n < from || n > to)
-            if (rec.eps.length === 0) rec.cleared = true
-            rec.lastProgress = currentProgress(id)
-            saveWatched()
+            const episodes = visibleEpisodes(id, from, to)
+            if (!episodes.length) {
+                deleteError.set("No episodes are checked between " + from + " and " + to + ".")
+                return
+            }
+            hide(id, episodes, "range", (from === to ? "Episode " + from : from + "-" + to + " episodes") + " deleted")
+            saveMarks()
             forgetPlayback(id)
-            notice.set("Episodes " + from + " to " + to + " were unchecked here. AniList was not changed.")
+            fromRef.setValue("")
+            toRef.setValue("")
             bump()
             refresh()
         })
+
+        // One handler per batch of deleted episodes shown in the tray
+        for (let i = 0; i < MAX_BATCHES; i++) {
+            ctx.registerEventHandler("cwe-recheck-" + i, () => {
+                const id = currentId()
+                if (!id) return
+                const r = rec(id)
+                const batch = r.batches[i]
+                if (!batch) return
+                unhide(id, batch.eps.slice())
+                saveMarks()
+                bump()
+                refresh()
+            })
+        }
 
         tray.render(() => {
             revision.get()
@@ -467,7 +591,7 @@ function init() {
                     onChange: "cwe-mode",
                     options: [
                         { label: "Only anime I'm currently watching", value: "current" },
-                        { label: "All anime I've watched (tracked on AniList)", value: "all" },
+                        { label: "All anime on my AniList", value: "all" },
                     ],
                 }),
             ]
@@ -477,20 +601,39 @@ function init() {
                 return tray.stack(items, { gap: 3 })
             }
 
-            loadCollection(false)
-            const info = mediaInfo(id)
-            seed(id)
-            const count = watched[id] ? watched[id].eps.length : 0
-            const limit = info.episodes ? " (1 to " + info.episodes + ")" : ""
+            if (!infos[id]) {
+                // Not known yet: fetch it, then draw again
+                loadInfo(id, false).then(() => {
+                    bump()
+                    refresh()
+                })
+            }
+            const media = mediaInfo(id)
+            const limit = media.episodes ? " (1 to " + media.episodes + ")" : ""
+            const total = allowed(id) || !infos[id] ? count(id) : count(id)
+            const r = rec(id)
 
-            items.push(tray.text(String(info.title || "This anime"), { style: { fontWeight: "600", fontSize: "1.05rem", marginTop: "0.5rem" } }))
-            items.push(tray.text(count + (count === 1 ? " episode" : " episodes") + " checked", { style: { opacity: "0.7" } }))
+            const batchButtons = (kind) => r.batches
+                .map((batch, index) => ({ batch: batch, index: index }))
+                .filter((entry) => entry.batch.kind === kind)
+                .map((entry) => tray.button(entry.batch.label + " - re-check episodes", {
+                    onClick: "cwe-recheck-" + entry.index,
+                    intent: "gray-subtle",
+                    size: "sm",
+                }))
+
+            items.push(tray.text(String(media.title || "This anime"), { style: { fontWeight: "600", fontSize: "1.05rem", marginTop: "0.5rem" } }))
+            items.push(tray.text(total + (total === 1 ? " episode" : " episodes") + " checked", { style: { opacity: "0.7" } }))
+            if (!allowed(id) && infos[id]) {
+                items.push(tray.text("Marks are hidden here because this anime is not in your Watching list. Change the setting above to see them.", { style: { opacity: "0.6", fontSize: "0.8rem" } }))
+            }
 
             items.push(tray.input("Mark episodes as watched" + limit, { fieldRef: markRef, placeholder: "Up to episode number" }))
             if (markError.get()) items.push(tray.text(markError.get(), { style: { color: "#ef4444" } }))
             items.push(tray.button("Mark 1 to this episode as watched", { onClick: "cwe-mark", intent: "primary" }))
 
             items.push(tray.button("Delete all checked episodes", { onClick: "cwe-clear-all", intent: "alert-subtle" }))
+            batchButtons("all").forEach((button) => items.push(button))
 
             items.push(tray.flex([
                 tray.input("Delete from episode", { fieldRef: fromRef, placeholder: "From" }),
@@ -498,6 +641,7 @@ function init() {
             ], { gap: 2 }))
             if (deleteError.get()) items.push(tray.text(deleteError.get(), { style: { color: "#ef4444" } }))
             items.push(tray.button("Delete checked episodes", { onClick: "cwe-clear-range", intent: "alert-subtle" }))
+            batchButtons("range").forEach((button) => items.push(button))
 
             if (notice.get()) items.push(tray.text(notice.get(), { style: { color: "#22c55e" } }))
             return tray.stack(items, { gap: 2 })
