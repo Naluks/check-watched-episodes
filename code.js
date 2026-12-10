@@ -21,7 +21,6 @@ function init() {
 
         const BIG = "[data-episode-card]"
         const SMALL = "[data-episode-grid-item]"
-        const OVERLAY = "[data-cwe]"
         const HEADER_BADGE = "[data-media-page-header-progress-badge]"
         const HEADER_NUMBER = "[data-media-page-header-progress-badge-progress]"
         const HEADER_OURS = "[data-cwe-progress]"
@@ -84,6 +83,7 @@ function init() {
         const saved = load("library", {})
         Object.keys(saved).forEach((key) => { library[key] = saved[key] })
         let librarySynced = 0
+        let libraryCount = Object.keys(library).length
         let hasToken = true
         let syncProblem = ""
         const mediaCache = {} // mediaId -> { episodes, title }
@@ -115,9 +115,13 @@ function init() {
                 return null
             }
             hasToken = true
-            const viewer = gql("query{Viewer{id}}", {})
-            const userId = viewer && viewer.Viewer && viewer.Viewer.id
-            if (!userId) throw new Error("no user")
+            let userId = load("userId", 0)
+            if (!userId) {
+                const viewer = gql("query{Viewer{id}}", {})
+                userId = viewer && viewer.Viewer && viewer.Viewer.id
+                if (!userId) throw new Error("no user")
+                $storage.set("userId", userId)
+            }
             const data = gql("query($u:Int){MediaListCollection(userId:$u,type:ANIME){lists{entries{mediaId status progress media{episodes title{userPreferred romaji english}}}}}}", { u: userId })
             const lists = (data && data.MediaListCollection && data.MediaListCollection.lists) || []
             const out = {}
@@ -159,7 +163,8 @@ function init() {
         }
 
         // Returns true when something changed
-        function syncLibrary() {
+        // thorough: also merge Seanime's own copy of your lists (slower)
+        function syncLibrary(thorough) {
             let fromToken = null
             let fromSeanime = null
             syncProblem = ""
@@ -170,15 +175,26 @@ function init() {
                 syncProblem = "Could not read your list from AniList: " + e
                 console.warn(syncProblem)
             }
-            try {
-                fromSeanime = fetchFromSeanime()
+            if (thorough || !fromToken) {
+                try {
+                    fromSeanime = fetchFromSeanime()
+                }
+                catch (e) {
+                    console.warn("Could not read Seanime's collection", e)
+                }
             }
-            catch (e) {
-                console.warn("Could not read Seanime's collection", e)
+            if (!fromToken && !fromSeanime) {
+                if (!syncProblem) syncProblem = "Could not read your list."
+                return false
             }
-            if (!fromToken && !fromSeanime) return false
+            if (!fromToken && !hasToken && !syncProblem) syncProblem = "No AniList token: using Seanime's copy of your list."
+            else if (!fromToken && !syncProblem) syncProblem = "Using Seanime's copy of your list."
+            // Without a fresh answer from AniList, keep what is saved for anime Seanime's copy does not have
+            const keep = {}
+            if (!fromToken) Object.keys(library).forEach((id) => { keep[id] = library[id] })
 
             const next = {}
+            Object.keys(keep).forEach((id) => { next[id] = keep[id] })
             if (fromSeanime) Object.keys(fromSeanime).forEach((id) => { next[id] = fromSeanime[id] })
             // AniList's own answer is the freshest
             if (fromToken) Object.keys(fromToken).forEach((id) => { next[id] = fromToken[id] })
@@ -187,6 +203,7 @@ function init() {
             Object.keys(library).forEach((id) => { delete library[id] })
             Object.keys(next).forEach((id) => { library[id] = next[id] })
             librarySynced = Date.now()
+            libraryCount = Object.keys(library).length
             if (JSON.stringify(library) === before) return false
             $storage.set("library", library)
             return true
@@ -334,16 +351,22 @@ function init() {
             return current.pathname === "/entry" ? current.id : 0
         }
 
-        const CHECK_SVG = '<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#22c55e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="filter:drop-shadow(0 1px 3px rgba(0,0,0,.6))"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>'
-
-        function overlayHTML(big) {
-            return big
-                ? '<span style="color:#22c55e;font-weight:700;font-size:1.7rem;letter-spacing:.02em;text-shadow:0 1px 4px rgba(0,0,0,.7)">Watched</span>'
-                : CHECK_SVG
+        // The marks are drawn by one style sheet, so they cost a single request however many episodes there are
+        // and they also show on episodes the page draws later.
+        function buildCss(id, episodes) {
+            const big = []
+            const small = []
+            episodes.forEach((n) => {
+                const match = "[data-media-id=\"" + id + "\"][data-progress-number=\"" + n + "\"]"
+                big.push(BIG + match + " [data-episode-card-image-container]::after")
+                small.push(SMALL + match + " [data-episode-grid-item-image-container]::after")
+            })
+            const base = "{position:absolute;top:0;left:0;right:0;bottom:0;z-index:3;display:flex;align-items:center;justify-content:center;"
+                + "background:rgba(0,0,0,.55);pointer-events:none;border-radius:inherit;color:#22c55e;font-weight:700;"
+                + "text-shadow:0 1px 4px rgba(0,0,0,.7);"
+            return big.join(",") + base + "content:\"Watched\";font-size:1.7rem;letter-spacing:.02em}\n"
+                + small.join(",") + base + "content:\"\\2713\";font-size:2rem}"
         }
-
-        const OVERLAY_STYLE = "position:absolute;top:0;left:0;right:0;bottom:0;z-index:3;display:flex;align-items:center;justify-content:center;"
-            + "background:rgba(0,0,0,.55);pointer-events:none;border-radius:inherit"
 
         let painting = false
         let paintAgain = false
@@ -371,68 +394,27 @@ function init() {
             painting = false
         }
 
-        async function clearAll() {
-            const overlays = await ctx.dom.query(OVERLAY)
-            overlays.forEach((element) => element.remove())
-            const ours = await ctx.dom.queryOne(HEADER_OURS)
-            if (ours) {
-                ours.remove()
-                const original = await ctx.dom.queryOne(HEADER_NUMBER)
-                if (original) original.setCssText("")
+        let lastCss = null
+
+        async function setStyle(css) {
+            let style = await ctx.dom.queryOne("[data-cwe-style]")
+            if (!style) {
+                if (!css) return
+                const head = await ctx.dom.queryOne("head")
+                if (!head) return
+                style = await ctx.dom.createElement("style")
+                style.setAttribute("data-cwe-style", "")
+                head.append(style)
+                lastCss = null
             }
+            if (css === lastCss) return
+            style.setInnerHTML(css)
+            lastCss = css
         }
 
-        async function paint() {
-            const id = currentId()
-            if (!id) {
-                await clearAll()
-                return
-            }
-            const show = allowed(id)
-
-            // Overlays on the episode images
-            const wanted = {}
-            const targets = []
-            const collect = async (selector, big) => {
-                const elements = await ctx.dom.query(selector)
-                elements.forEach((element) => {
-                    const attributes = element.attributes || {}
-                    const mediaId = Number(attributes["data-media-id"])
-                    const episode = Number(attributes["data-progress-number"]) || 0
-                    if (mediaId !== id || !episode) return
-                    if (!show || !isVisible(id, episode)) return
-                    const key = (big ? "card:" : "item:") + mediaId + ":" + episode
-                    wanted[key] = true
-                    targets.push({ element: element, key: key, big: big })
-                })
-            }
-            await collect(BIG, true)
-            await collect(SMALL, false)
-
-            const existing = {}
-            const overlays = await ctx.dom.query(OVERLAY)
-            for (const overlay of overlays) {
-                const key = (overlay.attributes || {})["data-cwe-key"]
-                if (!key || !wanted[key] || existing[key]) overlay.remove()
-                else existing[key] = true
-            }
-            for (const target of targets) {
-                if (existing[target.key]) continue
-                existing[target.key] = true
-                const container = await target.element.queryOne(target.big ? "[data-episode-card-image-container]" : "[data-episode-grid-item-image-container]")
-                if (!container) continue
-                const overlay = await ctx.dom.createElement("div")
-                overlay.setAttribute("data-cwe", "")
-                overlay.setAttribute("data-cwe-key", target.key)
-                overlay.setCssText(OVERLAY_STYLE)
-                overlay.setInnerHTML(overlayHTML(target.big))
-                container.append(overlay)
-            }
-
-            // The number at the top of the page
+        async function paintHeader(total) {
             const badge = await ctx.dom.queryOne(HEADER_BADGE)
             if (!badge) return
-            const total = show ? count(id) : 0
             const ours = await ctx.dom.queryOne(HEADER_OURS)
             const original = await badge.queryOne(HEADER_NUMBER)
             if (!original) return
@@ -443,16 +425,21 @@ function init() {
                 }
                 return
             }
-            if (ours && (ours.attributes || {})["data-cwe-progress"] === String(total)) {
-                original.setCssText("display:none")
-                return
-            }
+            if (ours && (ours.attributes || {})["data-cwe-progress"] === String(total)) return
             if (ours) ours.remove()
             original.setCssText("display:none")
             const number = await ctx.dom.createElement("span")
             number.setAttribute("data-cwe-progress", String(total))
             number.setInnerHTML(String(total))
             original.after(number)
+        }
+
+        async function paint() {
+            const id = currentId()
+            const show = !!id && allowed(id)
+            const episodes = show ? visibleEpisodes(id, 1, highest(id)) : []
+            await setStyle(episodes.length ? buildCss(id, episodes) : "")
+            await paintHeader(episodes.length)
         }
 
         // ------------------------------------------------------------------ tray
@@ -481,6 +468,14 @@ function init() {
             const value = event && event.value ? event.value : modeRef.current
             settings.mode = value === "all" ? "all" : "current"
             $storage.set("settings", settings)
+            bump()
+            refresh()
+        })
+
+        ctx.registerEventHandler("cwe-sync", () => {
+            syncLibrary(true)
+            if (syncProblem) ctx.toast.warning(syncProblem)
+            else ctx.toast.success("Synced " + libraryCount + " anime from AniList")
             bump()
             refresh()
         })
@@ -534,7 +529,7 @@ function init() {
                 catch (e) {
                     console.warn("Could not refresh the collection", e)
                 }
-                if (syncLibrary()) {
+                if (syncLibrary(false)) {
                     bump()
                     refresh()
                 }
@@ -614,7 +609,10 @@ function init() {
             revision.get()
             const id = currentId()
             const items = [
-                tray.text("Check Watched Episodes", { style: { fontWeight: "600", fontSize: "1rem" } }),
+                tray.flex([
+                    tray.text("Check Watched Episodes", { style: { fontWeight: "600", fontSize: "1rem" } }),
+                    tray.button("Sync AniList", { onClick: "cwe-sync", intent: "primary-subtle", size: "sm" }),
+                ], { gap: 2, style: { alignItems: "center", justifyContent: "space-between" } }),
                 tray.select("Show marks on", {
                     fieldRef: modeRef,
                     onChange: "cwe-mode",
@@ -624,6 +622,11 @@ function init() {
                     ],
                 }),
             ]
+
+            const syncedText = librarySynced
+                ? libraryCount + " anime synced from AniList at " + new Date(librarySynced).toTimeString().slice(0, 5)
+                : libraryCount + " anime saved from the last sync"
+            items.push(tray.text(syncProblem || syncedText, { style: { opacity: "0.6", fontSize: "0.75rem", color: syncProblem ? "#f59e0b" : undefined } }))
 
             if (!id) {
                 items.push(tray.text("Open an anime page to manage its episodes.", { style: { opacity: "0.6" } }))
@@ -688,11 +691,12 @@ function init() {
                 refresh()
                 ctx.setTimeout(() => refresh(), 400)
                 ctx.setTimeout(() => refresh(), 1500)
-                if (Date.now() - librarySynced > 15000) {
+                // Only ask AniList again when this anime is not known yet
+                if (!library[id] && Date.now() - librarySynced > 60000) {
                     ctx.setTimeout(() => {
-                        if (syncLibrary()) bump()
+                        if (syncLibrary(false)) bump()
                         refresh()
-                    }, 1200)
+                    }, 1500)
                 }
             }
             else refresh()
@@ -700,33 +704,32 @@ function init() {
         ctx.screen.loadCurrent()
 
         ctx.dom.onReady(() => {
-            ctx.dom.observe(BIG, () => refresh())
-            ctx.dom.observe(SMALL, () => refresh())
             ctx.dom.observe(HEADER_BADGE, () => refresh())
         })
         ctx.dom.onMainTabReady(() => {
             painting = false
+            lastCss = null
             refresh()
         })
 
         ctx.setInterval(() => checkPlayback(), POLL_MS)
         checkPlayback()
 
-        // The page redraws its episodes by itself at times: look again now and then so the marks never go missing
+        // The page redraws its header by itself at times: look again now and then so the number never goes missing
         ctx.setInterval(() => {
             if (currentId()) refresh()
         }, 2000)
 
         // Read the whole AniList list on start and every few minutes
         ctx.setTimeout(() => {
-            if (syncLibrary()) bump()
+            if (syncLibrary(false)) bump()
             refresh()
-        }, 300)
+        }, 4000)
         ctx.setInterval(() => {
-            if (syncLibrary()) {
+            if (syncLibrary(false)) {
                 bump()
                 refresh()
             }
-        }, 120000)
+        }, 300000)
     })
 }
