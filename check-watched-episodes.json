@@ -1,7 +1,7 @@
 {
     "id": "check-watched-episodes",
     "name": "Check Watched Episodes",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "manifestURI": "https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/check-watched-episodes.json",
     "language": "javascript",
     "type": "plugin",
