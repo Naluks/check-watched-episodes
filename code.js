@@ -10,6 +10,56 @@
 // Deleting only hides marks in this plugin. It never changes AniList.
 
 function init() {
+    // ------------------------------------------------------------------ rewatch counting (shared with Entry Page Tools)
+    // Seanime never updates the progress of an episode you have already seen, so it never counts a rewatch.
+    // These hooks add one to AniList's rewatch counter when you finish the last episode of a rewatch.
+    // Entry Page Tools has the same code: a shared lock makes sure it only counts once when both are installed.
+    // Hook callbacks run in their own VM, so each one is self-contained.
+    $app.onPreUpdateEntryProgress((e) => {
+        try {
+            let entry = null
+            const collection = $anilist.getAnimeCollection(false)
+            const lists = (collection && collection.MediaListCollection && collection.MediaListCollection.lists) || []
+            for (let i = 0; i < lists.length && !entry; i++) {
+                const entries = lists[i].entries || []
+                for (let j = 0; j < entries.length; j++) {
+                    if (entries[j].media && entries[j].media.id === Number(e.mediaId)) {
+                        entry = entries[j]
+                        break
+                    }
+                }
+            }
+            const total = Number(e.totalCount) || 0
+            if (entry && entry.status === "REPEATING" && total > 0 && Number(e.progress) >= total) {
+                const key = "rewatch.finish." + Number(e.mediaId)
+                const existing = $store.get(key)
+                if (!existing || Date.now() - Number(existing.at || 0) > 60000) {
+                    $store.set(key, { repeat: Number(entry.repeat) || 0, at: Date.now() })
+                }
+            }
+        }
+        catch (err) {
+            console.error("check-watched-episodes: rewatch check failed", err)
+        }
+        e.next()
+    })
+
+    $app.onPostUpdateEntryProgress((e) => {
+        try {
+            const key = "rewatch.finish." + Number(e.mediaId)
+            const flag = $store.get(key)
+            if (flag && flag.at && Date.now() - Number(flag.at) < 60000) {
+                $store.set(key, null)
+                $anilist.updateEntryRepeat(Number(e.mediaId), (Number(flag.repeat) || 0) + 1)
+                $anilist.refreshAnimeCollection()
+                console.log("check-watched-episodes: rewatch counted for " + Number(e.mediaId))
+            }
+        }
+        catch (err) {
+            console.error("check-watched-episodes: could not count the rewatch", err)
+        }
+        e.next()
+    })
     $ui.register((ctx) => {
         // An episode counts as watched when this share of it has been played
         const THRESHOLD = 0.85
@@ -83,6 +133,14 @@ function init() {
         const saved = load("library", {})
         Object.keys(saved).forEach((key) => { library[key] = saved[key] })
         let librarySynced = 0
+        let librarySavedAt = Number(load("libraryAt", 0)) || 0
+        // When AniList says "rate limited", stop asking for a while
+        let backoffUntil = 0
+        const missingAt = {} // mediaId -> when the lookup last failed
+
+        function limited(e) {
+            if (/rate|429|too many|cooldown/i.test(String(e))) backoffUntil = Date.now() + 5 * 60 * 1000
+        }
         let libraryCount = Object.keys(library).length
         let hasToken = true
         let syncProblem = ""
@@ -168,18 +226,24 @@ function init() {
             let fromToken = null
             let fromSeanime = null
             syncProblem = ""
+            if (Date.now() < backoffUntil) {
+                syncProblem = "AniList is rate limited: trying again in a few minutes."
+                return false
+            }
             try {
                 fromToken = fetchFromToken()
             }
             catch (e) {
+                limited(e)
                 syncProblem = "Could not read your list from AniList: " + e
                 console.warn(syncProblem)
             }
-            if (thorough || !fromToken) {
+            if ((thorough || !fromToken) && Date.now() >= backoffUntil) {
                 try {
                     fromSeanime = fetchFromSeanime()
                 }
                 catch (e) {
+                    limited(e)
                     console.warn("Could not read Seanime's collection", e)
                 }
             }
@@ -199,10 +263,19 @@ function init() {
             // AniList's own answer is the freshest
             if (fromToken) Object.keys(fromToken).forEach((id) => { next[id] = fromToken[id] })
 
+            // A rewatch began (Completed -> Rewatching, or the progress went back): forget the marks of the last watch
+            Object.keys(next).forEach((id) => {
+                const was = library[id]
+                const now = next[id]
+                if (was && now.status === "REPEATING" && (was.status !== "REPEATING" || now.progress < was.progress)) resetMarks(id)
+            })
+
             const before = JSON.stringify(library)
             Object.keys(library).forEach((id) => { delete library[id] })
             Object.keys(next).forEach((id) => { library[id] = next[id] })
             librarySynced = Date.now()
+            librarySavedAt = librarySynced
+            $storage.set("libraryAt", librarySavedAt)
             libraryCount = Object.keys(library).length
             if (JSON.stringify(library) === before) return false
             $storage.set("library", library)
@@ -213,7 +286,9 @@ function init() {
             if (mediaCache[id]) return mediaCache[id]
             const entry = library[id]
             const info = { episodes: entry ? entry.episodes || 0 : 0, title: entry ? entry.title || "" : "" }
-            if (!info.episodes || !info.title) {
+            // A failed lookup is not repeated for 10 minutes (this runs on every redraw)
+            const recentlyFailed = missingAt[id] && Date.now() - missingAt[id] < 10 * 60 * 1000
+            if ((!info.episodes || !info.title) && !recentlyFailed && Date.now() >= backoffUntil) {
                 try {
                     const media = $anilist.getAnime(id)
                     if (media) {
@@ -222,8 +297,11 @@ function init() {
                     }
                 }
                 catch (e) {
+                    limited(e)
                     console.warn("Could not read the anime " + id, e)
                 }
+                if (!info.episodes && !info.title) missingAt[id] = Date.now()
+                else if (!info.episodes) missingAt[id] = Date.now()
             }
             if (info.episodes || info.title) mediaCache[id] = info
             return info
@@ -298,6 +376,74 @@ function init() {
             if (r.extra.indexOf(episode) < 0) r.extra.push(episode)
         }
 
+
+        // ------------------------------------------------------------------ rewatching
+        // A rewatch starts when you play episode 1 of an anime that is Completed. The old marks are cleared
+        // and the episodes are checked again one by one as you watch them.
+
+        function resetMarks(id) {
+            marks[id] = { extra: [], deleted: [], batches: [] }
+            saveMarks()
+        }
+
+        function collectionEntry(id) {
+            try {
+                const collection = $anilist.getAnimeCollection(false)
+                const lists = (collection && collection.MediaListCollection && collection.MediaListCollection.lists) || []
+                for (let i = 0; i < lists.length; i++) {
+                    const entries = lists[i].entries || []
+                    for (let j = 0; j < entries.length; j++) {
+                        if (entries[j].media && entries[j].media.id === id) return entries[j]
+                    }
+                }
+            }
+            catch (e) {
+                console.warn("Could not read the collection", e)
+            }
+            return null
+        }
+
+        function takeLock(key, ms) {
+            const k = "rewatch.lock." + key
+            const last = Number($store.get(k) || 0)
+            if (last && Date.now() - last < ms) return false
+            $store.set(k, Date.now())
+            return true
+        }
+
+        // Returns true when a rewatch of several episodes has just started (the marks were cleared)
+        function startRewatch(id, episode) {
+            const info = library[id]
+            if (!info || info.status !== "COMPLETED" || episode !== 1) return false
+            const total = info.episodes || mediaInfo(id).episodes || 0
+            const entry = collectionEntry(id)
+            try {
+                // Only one plugin tells AniList: the lock is shared with Entry Page Tools
+                if (entry && takeLock("start." + id, 2 * 60 * 1000)) {
+                    if (total === 1) {
+                        $anilist.updateEntryRepeat(id, (Number(entry.repeat) || 0) + 1)
+                        ctx.toast.info("Rewatch counted on AniList")
+                    }
+                    else {
+                        $anilist.updateEntry(id, "REPEATING", Number(entry.score) || 0, 1, undefined, undefined)
+                        ctx.toast.info("Rewatch started on AniList")
+                    }
+                    ctx.setTimeout(() => {
+                        try { $anilist.refreshAnimeCollection() } catch (e) { console.warn("Could not refresh the collection", e) }
+                    }, 400)
+                }
+            }
+            catch (e) {
+                console.error("Could not start the rewatch", e)
+                return false
+            }
+            if (total === 1) return false
+            resetMarks(id)
+            library[id] = Object.assign({}, info, { status: "REPEATING", progress: 1 })
+            $storage.set("library", library)
+            return true
+        }
+
         // ------------------------------------------------------------------ marking while playing
 
         function checkPlayback() {
@@ -316,6 +462,7 @@ function init() {
                 if (updated <= (handled[item.mediaId] || 0)) return
                 if (item.currentTime / item.duration >= THRESHOLD) {
                     // Played long enough: it counts as watched, also when it was deleted here before (a rewatch)
+                    startRewatch(Number(item.mediaId), Number(item.episodeNumber))
                     checkEpisode(item.mediaId, item.episodeNumber)
                     handled[item.mediaId] = updated
                     touched = true
@@ -721,8 +868,11 @@ function init() {
         }, 2000)
 
         // Read the whole AniList list on start and every few minutes
+        // The saved copy is used at once: only ask AniList again at start when it is older than 10 minutes
         ctx.setTimeout(() => {
-            if (syncLibrary(false)) bump()
+            if (!Object.keys(library).length || Date.now() - librarySavedAt > 10 * 60 * 1000) {
+                if (syncLibrary(false)) bump()
+            }
             refresh()
         }, 4000)
         ctx.setInterval(() => {
@@ -730,6 +880,6 @@ function init() {
                 bump()
                 refresh()
             }
-        }, 300000)
+        }, 600000)
     })
 }
