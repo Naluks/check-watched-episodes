@@ -62,6 +62,10 @@ Check Watched Episodes puts a green **Watched** mark on the episodes of an anime
 - If an anime's episode count is unknown (some airing shows), the upper limit check is skipped.
 - After updating from an older version, grant the permissions again.
 
+## Changelog
+
+- **1.5.1** - Marking episodes of a **releasing** anime no longer sets it to Completed in Seanime and AniList. The plugin only sends the real episode total, never the number of aired episodes.
+
 ## More plugins by Naluks
 
 | Plugin | What it does |

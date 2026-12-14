@@ -285,7 +285,7 @@ function init() {
         function mediaInfo(id) {
             if (mediaCache[id]) return mediaCache[id]
             const entry = library[id]
-            const info = { episodes: entry ? entry.episodes || 0 : 0, title: entry ? entry.title || "" : "" }
+            const info = { episodes: entry ? entry.episodes || 0 : 0, total: entry ? entry.episodes || 0 : 0, title: entry ? entry.title || "" : "" }
             // A failed lookup is not repeated for 10 minutes (this runs on every redraw)
             const recentlyFailed = missingAt[id] && Date.now() - missingAt[id] < 10 * 60 * 1000
             if ((!info.episodes || !info.title) && !recentlyFailed && Date.now() >= backoffUntil) {
@@ -293,6 +293,8 @@ function init() {
                     const media = $anilist.getAnime(id)
                     if (media) {
                         if (!info.title) info.title = pickTitle(media.title)
+                        // total = the real number of episodes (0 while unknown); episodes = what can be marked right now
+                        if (!info.total) info.total = media.episodes || 0
                         if (!info.episodes) info.episodes = media.episodes || (media.nextAiringEpisode && media.nextAiringEpisode.episode ? media.nextAiringEpisode.episode - 1 : 0) || 0
                     }
                 }
@@ -643,7 +645,8 @@ function init() {
                 return
             }
             try {
-                $anilist.updateEntryProgress(id, number, media.episodes || undefined)
+                // Only the real total is sent: with a made-up total AniList would mark a releasing anime as completed
+                $anilist.updateEntryProgress(id, number, media.total || undefined)
             }
             catch (e) {
                 markError.set("Could not update AniList: " + e)
@@ -660,9 +663,9 @@ function init() {
 
             const previous = library[id] || {}
             library[id] = {
-                status: media.episodes && number >= media.episodes ? "COMPLETED" : (previous.status || "CURRENT"),
+                status: media.total && number >= media.total ? "COMPLETED" : (previous.status || "CURRENT"),
                 progress: number,
-                episodes: previous.episodes || media.episodes || 0,
+                episodes: previous.episodes || media.total || 0,
                 title: previous.title || media.title || "",
             }
             $storage.set("library", library)
