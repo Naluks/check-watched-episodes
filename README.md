@@ -64,6 +64,7 @@ Check Watched Episodes puts a green **Watched** mark on the episodes of an anime
 
 ## Changelog
 
+- **1.6.0** - Removing marks by hand now also removes the faded look of the episode card. Lowering the episode counter by hand now clears the checks above the new number. The current progress is read from Seanime's own copy of your list, so changes show within a couple of seconds. Fixed the status being read wrongly in the rewatch counter.
 - **1.5.1** - Marking episodes of a **releasing** anime no longer sets it to Completed in Seanime and AniList. The plugin only sends the real episode total, never the number of aired episodes.
 
 ## More plugins by Naluks

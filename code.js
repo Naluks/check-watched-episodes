@@ -30,7 +30,7 @@ function init() {
                 }
             }
             const total = Number(e.totalCount) || 0
-            if (entry && entry.status === "REPEATING" && total > 0 && Number(e.progress) >= total) {
+            if (entry && String(entry.status) === "REPEATING" && total > 0 && Number(e.progress) >= total) {
                 const key = "rewatch.finish." + Number(e.mediaId)
                 const existing = $store.get(key)
                 if (!existing || Date.now() - Number(existing.at || 0) > 60000) {
@@ -309,20 +309,80 @@ function init() {
             return info
         }
 
+        // Seanime's own copy of the list changes at once when you edit the counter by hand, while the saved library is only
+        // refreshed now and then: read the current status and progress from Seanime's copy (remembered for 1.5 seconds)
+        const freshMemo = {}
+        let collMap = null
+        let collAt = 0
+        // One pass over Seanime's copy of the list serves every anime for 1.5 seconds
+        function collectionMap() {
+            if (collMap && Date.now() - collAt < 1500) return collMap
+            const map = {}
+            try {
+                const collection = $anilist.getAnimeCollection(false)
+                const lists = (collection && collection.MediaListCollection && collection.MediaListCollection.lists) || []
+                for (let i = 0; i < lists.length; i++) {
+                    const entries = lists[i].entries || []
+                    for (let j = 0; j < entries.length; j++) {
+                        if (entries[j] && entries[j].media) map[entries[j].media.id] = entries[j]
+                    }
+                }
+            }
+            catch (e) {
+                console.warn("Could not read the collection", e)
+                return collMap || map
+            }
+            collMap = map
+            collAt = Date.now()
+            return map
+        }
+        function fresh(id) {
+            const hit = freshMemo[id]
+            if (hit && Date.now() - hit.at < 1500) return hit
+            const entry = collectionMap()[Number(id)]
+            const now = entry ? { at: Date.now(), status: String(entry.status || ""), progress: Number(entry.progress) || 0 } : { at: Date.now(), none: true }
+            freshMemo[id] = now
+            if (!now.none) {
+                const was = lastProgress[id]
+                lastProgress[id] = now.progress
+                // The counter was lowered by hand: checks above the new number no longer apply
+                if (was !== undefined && now.progress < was && marks[id]) {
+                    const r = rec(id)
+                    r.extra = r.extra.filter((n) => n <= now.progress)
+                    r.deleted = r.deleted.filter((n) => n <= now.progress)
+                    r.batches.forEach((batch) => { batch.eps = batch.eps.filter((n) => n <= now.progress) })
+                    r.batches = r.batches.filter((batch) => batch.eps.length > 0)
+                    saveMarks()
+                }
+                if (library[id] && (library[id].progress !== now.progress || library[id].status !== now.status)) {
+                    library[id].progress = now.progress
+                    library[id].status = now.status
+                    $storage.set("library", library)
+                }
+            }
+            return now
+        }
+        const lastProgress = {}
+
         // Highest episode AniList counts as watched
         function derived(id) {
             const info = library[id]
             if (!info) return 0
-            let progress = info.progress || 0
+            const f = fresh(id)
+            let progress = f && !f.none ? f.progress : info.progress || 0
+            const status = f && !f.none ? f.status : info.status
             // A finished show counts in full, even when its progress was never filled in
-            if (info.status === "COMPLETED") progress = Math.max(progress, info.episodes || mediaInfo(id).episodes || 0)
+            if (status === "COMPLETED") progress = Math.max(progress, info.episodes || mediaInfo(id).episodes || 0)
             return progress
         }
 
         function allowed(id) {
             if (settings.mode === "all") return true
             const info = library[id]
-            return !!info && (info.status === "CURRENT" || info.status === "REPEATING")
+            if (!info) return false
+            const f = fresh(id)
+            const status = f && !f.none ? f.status : info.status
+            return status === "CURRENT" || status === "REPEATING"
         }
 
         // ------------------------------------------------------------------ marks
@@ -502,9 +562,14 @@ function init() {
 
         // The marks are drawn by one style sheet, so they cost a single request however many episodes there are
         // and they also show on episodes the page draws later.
-        function buildCss(id, episodes) {
+        function buildCss(id, episodes, deleted) {
             const big = []
             const small = []
+            const unfade = []
+            ;(deleted || []).forEach((n) => {
+                const match = "[data-media-id=\"" + id + "\"][data-progress-number=\"" + n + "\"]"
+                unfade.push(SMALL + match + " [data-episode-grid-item-image]")
+            })
             episodes.forEach((n) => {
                 const match = "[data-media-id=\"" + id + "\"][data-progress-number=\"" + n + "\"]"
                 big.push(BIG + match + " [data-episode-card-image-container]::after")
@@ -513,8 +578,9 @@ function init() {
             const base = "{position:absolute;top:0;left:0;right:0;bottom:0;z-index:3;display:flex;align-items:center;justify-content:center;"
                 + "background:rgba(0,0,0,.55);pointer-events:none;border-radius:inherit;color:#22c55e;font-weight:700;"
                 + "text-shadow:0 1px 4px rgba(0,0,0,.7);"
-            return big.join(",") + base + "content:\"Watched\";font-size:1.7rem;letter-spacing:.02em}\n"
-                + small.join(",") + base + "content:\"\\2713\";font-size:2rem}"
+            return (big.length ? big.join(",") + base + "content:\"Watched\";font-size:1.7rem;letter-spacing:.02em}\n"
+                + small.join(",") + base + "content:\"\\2713\";font-size:2rem}" : "")
+                + (unfade.length ? "\n" + unfade.join(",") + "{opacity:1!important}" : "")
         }
 
         let painting = false
@@ -587,7 +653,8 @@ function init() {
             const id = currentId()
             const show = !!id && allowed(id)
             const episodes = show ? visibleEpisodes(id, 1, highest(id)) : []
-            await setStyle(episodes.length ? buildCss(id, episodes) : "")
+            const deleted = show && marks[id] ? marks[id].deleted.slice() : []
+            await setStyle(episodes.length || deleted.length ? buildCss(id, episodes, deleted) : "")
             await paintHeader(episodes.length)
         }
 
