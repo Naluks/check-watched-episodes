@@ -1,38 +1,79 @@
-# Check Watched Episodes (Seanime plugin)
+# Check Watched Episodes
 
-Marks the episodes you have watched on the anime page.
+> See at a glance which episodes you have watched.
 
-## What it does
-- **Big episode cards:** a semi-transparent box over the image with "Watched" in green.
-- **Small episode list:** the same box with a green check mark.
-- **Number at the top** of the anime page (the `0/12`) shows how many episodes are checked.
-- An episode is checked automatically once about **85%** of it has been played, so watching only a minute does not count. Episodes AniList already counts as watched are checked too, for every anime on your list, including shows you finished before installing the plugin (a completed show is checked in full). Your whole AniList list is read with your AniList token when Seanime starts and every 10 minutes (and at start only if the saved copy is older than 10 minutes), and a copy is saved in the plugin's storage, so the marks show up instantly when a page opens. "Only anime I'm currently watching" follows your Watching and Rewatching lists on AniList. Seanime already updates AniList by itself, so this plugin does not touch AniList for automatic marks.
+Check Watched Episodes puts a green **Watched** mark on the episodes of an anime page, based on your real viewing and on AniList.
 
-## Tray (Tray Plugins, then Check Watched Episodes)
-- **Sync AniList** (top right): reads your whole AniList list again right now. The line under it shows how many anime were synced, or what went wrong.
-- **Show marks on:** only anime you are currently watching, or all anime on your AniList. Switching never loses marks.
-- When an anime page is open, the tray shows the anime name and:
-  - **Mark episodes as watched:** enter a number; episodes 1 up to it are checked and your AniList progress is updated. An error is shown if the number is higher than the episode count.
-  - **Delete all checked episodes:** hides every mark. Display only, AniList is not changed. A button "N episodes deleted - re-check episodes" appears under it to bring them back.
-  - **Delete checked episodes:** enter a from and to number; hides the marks in that range, then clears the boxes. A button "x-x episodes deleted - re-check episodes" appears to bring them back. Display only, AniList is not changed. An error is shown if a number is higher than the episode count.
-  - Watching a deleted episode again (about 85%) checks it again.
+## Features
 
-## Rewatching (v1.5.0)
-- When you finish episode 1 of an anime that is **Completed**, the plugin sets it to **Rewatching** on AniList (progress 1). Seanime itself never does this, because it ignores episodes you have already seen.
-- The old marks (checked, deleted and undo history) of that anime are cleared, and the episodes are checked again one by one as you watch them.
-- When you finish the last episode of a rewatch, AniList's rewatch counter goes up by one. A one-episode anime just gets its counter raised.
-- Entry Page Tools has the same engine. With both installed, a shared lock makes sure each step happens only once.
+- **Big episode cards:** a semi-transparent box with **Watched** in green.
+- **Episode list:** the same box with a green check mark.
+- **Counter** at the top of the anime page shows how many episodes are checked.
+- An episode is checked once about **85%** of it has been played. Episodes AniList already counts as watched are checked too (a completed show is checked in full).
+- **Rewatching:** finishing episode 1 of a Completed anime sets it to **Rewatching** on AniList and clears the old marks. Finishing the last episode adds **+1 to AniList's rewatch counter**.
+- **Plugin tray:**
+  - **Sync AniList** reads your whole list again.
+  - **Show marks on** only anime you are watching, or all anime.
+  - **Mark episodes as watched** (episodes 1 to N, also updates AniList progress).
+  - **Delete all / a range of checked episodes** (display only) with an undo button.
 
-## Install
-Extensions, Add extension, paste:
-`https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/check-watched-episodes.json`
+## Requirements
 
-Then grant all permissions in the Extensions page, including **AniList token** and **Database**: they are needed to read your whole list. After updating from an older version, grant them again. For automatic marking, turn on "Enable watch history" in Seanime's settings.
+- **Seanime 3.x** with plugin support (developed and tested on 3.10).
+- *Enable watch history* turned on in Seanime's settings (for automatic marking).
+- An **AniList account** logged in to Seanime.
 
-## Files
-`code.js`, `check-watched-episodes.json`, `icon.png` (the tray icon) and this README all go in the root of the repository.
+## Recommended companions
 
-## Notes
-- Marks are stored in the plugin's own storage. They are not synced to AniList except through "Mark episodes as watched".
+- [Entry Page Tools](https://github.com/Naluks/seanime-entry-page-tools): has the same rewatch engine. With both installed a shared lock makes each step happen only once.
+
+## Installation
+
+1. In Seanime, open **Extensions**.
+2. Click **Add extension** and paste this manifest URL:
+
+   ```
+   https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/check-watched-episodes.json
+   ```
+
+3. Click **Find**, then **Install**.
+4. Open the plugin's permission prompt and **grant every permission** it lists (see [Permissions](#permissions) for why each one is needed).
+5. Reload the page (**Ctrl+R**) so the plugin starts.
+
+**Updating:** Seanime may not update plugins that use the script permission by itself. If a new version is not picked up, remove the plugin and add it again with the same URL, then reload and grant the permissions again.
+
+## Permissions
+
+| Permission | Why it is needed |
+| --- | --- |
+| `storage` | Keeps the marks and a copy of your list so marks appear instantly. |
+| `anilist` | Reads your list and episode counts. |
+| `database`, `anilist-token` | Reads your whole list, and sets Rewatching / the rewatch counter. |
+
+## How to use it
+
+1. Open any anime page: marks appear automatically.
+2. Open the plugin tray (**Tray Plugins**, then **Check Watched Episodes**) to sync, filter or edit marks.
+
+## Good to know
+
+- Marks are stored in the plugin's own storage. They are not sent to AniList except through *Mark episodes as watched* and the rewatch handling.
 - Specials (episodes without a progress number) are not marked.
 - If an anime's episode count is unknown (some airing shows), the upper limit check is skipped.
+- After updating from an older version, grant the permissions again.
+
+## More plugins by Naluks
+
+| Plugin | What it does |
+| --- | --- |
+| [Entry Page Tools](https://github.com/Naluks/seanime-entry-page-tools) | Watch/Continue button, AniList editor, episode tools and skip buttons on every anime page |
+| [Sequel Alert](https://github.com/Naluks/seanime-sequel-alert) | Never miss the sequel of an anime you finished |
+| [Planning Watch](https://github.com/Naluks/seanime-planning-watch) | A page that reminds you what to start and what to resume |
+| [Studio Follow](https://github.com/Naluks/seanime-studio-follow) | Follow studios and staff, browse everything they made |
+| [For You](https://github.com/Naluks/seanime-for-you) | Personal recommendations from your highest rated anime |
+| [Exclude Anime on List](https://github.com/Naluks/Remove-anime-already-on-list) | Hide anime you already have from Home carousels |
+| [Recently Watched](https://github.com/Naluks/Recently-watched-seanime) | A "Recently watched" row on your Home screen |
+| [Hover Redesign](https://github.com/Naluks/seanime-hover-redesign) | A cleaner hover card on every poster |
+
+---
+Made by [Naluks](https://github.com/Naluks). Found a bug or have an idea? [Open an issue](https://github.com/Naluks/check-watched-episodes/issues).
