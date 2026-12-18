@@ -4,6 +4,14 @@
 
 Check Watched Episodes puts a green **Watched** mark on the episodes of an anime page, based on your real viewing and on AniList.
 
+| | |
+| --- | --- |
+| **ID** | `check-watched-episodes` |
+| **Author** | Naluks |
+| **Language** | Multi-language, written in JavaScript |
+| **Manifest URL** | `https://raw.githubusercontent.com/Naluks/check-watched-episodes/main/check-watched-episodes.json` |
+| **Website** | https://github.com/Naluks/check-watched-episodes |
+
 ## Features
 
 - **Big episode cards:** a semi-transparent box with **Watched** in green.
